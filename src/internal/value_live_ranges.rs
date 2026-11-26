@@ -221,7 +221,7 @@ impl ValueLiveRanges {
         reginfo: &impl RegInfo,
     ) -> Result<(), RegAllocError> {
         uses.clear();
-        hints.clear(func);
+        hints.clear();
         reg_matrix.clear();
         empty_segments.clear();
         self.value_sets.clear_and_resize(func.num_values());
@@ -246,7 +246,7 @@ impl ValueLiveRanges {
 
         // Sort hints from fixed defs/uses so that we can efficiently do range
         // queries on them later.
-        ctx.hints.sort_hints();
+        ctx.hints.sort_hints(func.num_values())?;
 
         // Builds `ValueSegment`s for each value from the collected uses.
         for value in func.values() {

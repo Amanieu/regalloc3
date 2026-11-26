@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use super::live_range::LiveRangeSegment;
-use crate::entity::EntitySet;
+use crate::RegAllocError;
 use crate::function::{Function, Inst, TerminatorKind, Value};
 use crate::reginfo::PhysReg;
 
@@ -30,7 +30,7 @@ struct HintKey {
 
 impl fmt::Display for HintKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let value = Value::new((self.bits >> 32) as usize);
+        let value = self.value();
         let inst = Inst::new((self.bits >> 1) as usize & 0x7fffffff);
         let pos = if self.bits & 1 == 0 { "out" } else { "in" };
         write!(f, "{value} at {inst}-{pos}")
@@ -38,6 +38,10 @@ impl fmt::Display for HintKey {
 }
 
 impl HintKey {
+    fn value(self) -> Value {
+        Value::new((self.bits >> 32) as usize)
+    }
+
     /// A hint about an incoming value at the given instruction boundary.
     pub fn incoming(value: Value, inst: Inst) -> Self {
         Self {
@@ -69,20 +73,20 @@ impl fmt::Display for Hint {
 /// Fixed register hints.
 pub struct Hints {
     hints: Vec<Hint>,
-    has_hint: EntitySet<Value>,
+    /// Start offset in the sorted hints for each value.
+    offsets: Vec<u32>,
 }
 
 impl Hints {
     pub fn new() -> Self {
         Self {
             hints: vec![],
-            has_hint: EntitySet::new(),
+            offsets: vec![],
         }
     }
 
-    pub fn clear(&mut self, func: &impl Function) {
+    pub fn clear(&mut self) {
         self.hints.clear();
-        self.has_hint.clear_and_resize(func.num_values());
     }
 
     /// Records a fixed definition at the given instruction.
@@ -110,7 +114,6 @@ impl Hints {
                 weight: func.block_frequency(block),
             });
         }
-        self.has_hint.insert(value);
     }
 
     /// Records a fixed use at the given instruction.
@@ -137,17 +140,11 @@ impl Hints {
                 } else {
                     value
                 };
-                if blockparam_idx.is_some() {
-                    self.has_hint.insert(value);
-                }
                 self.hints.push(Hint {
                     key: HintKey::outgoing(value, func.block_insts(pred).to),
                     reg,
                     weight: func.block_frequency(if is_jump { pred } else { block }),
                 });
-            }
-            if blockparam_idx.is_none() {
-                self.has_hint.insert(value);
             }
         } else {
             self.hints.push(Hint {
@@ -155,24 +152,49 @@ impl Hints {
                 reg,
                 weight: func.block_frequency(block),
             });
-            self.has_hint.insert(value);
         }
     }
 
     /// Sorts hints so that they can be efficiently queried by
     /// `hints_for_segment`.
-    pub fn sort_hints(&mut self) {
+    pub fn sort_hints(&mut self, num_values: usize) -> Result<(), RegAllocError> {
+        let num_hints =
+            u32::try_from(self.hints.len()).map_err(|_| RegAllocError::FunctionTooBig)?;
         self.hints.sort_unstable_by_key(|hint| hint.key);
+
+        // Value is the high part of the key, so all hints for a value are
+        // contiguous. Values skipped between runs get an empty slice.
+        self.offsets.clear();
+        self.offsets.reserve(num_values);
+        for (i, hint) in self.hints.iter().enumerate() {
+            let value = hint.key.value().index();
+            if value >= self.offsets.len() {
+                self.offsets.resize(value + 1, i as u32);
+            }
+        }
+        self.offsets.resize(num_values, num_hints);
 
         trace!("Fixed register hints:");
         for hint in &self.hints {
             trace!("- {hint}");
         }
+        Ok(())
+    }
+
+    fn hints_for_value(&self, value: Value) -> &[Hint] {
+        let i = value.index();
+        let start = self.offsets[i] as usize;
+        let end = self
+            .offsets
+            .get(i + 1)
+            .map(|&offset| offset as usize)
+            .unwrap_or(self.hints.len());
+        &self.hints[start..end]
     }
 
     /// Quickly checks whether the given value has a fixed-register hint.
     pub fn has_fixed_hint(&self, value: Value) -> bool {
-        self.has_hint.contains(value)
+        !self.hints_for_value(value).is_empty()
     }
 
     /// Returns an iterator over all the fixed-register hints covered by the
@@ -184,10 +206,9 @@ impl Hints {
     ) -> impl Iterator<Item = &Hint> + '_ {
         let start = HintKey::incoming(value, seg.from.inst());
         let end = HintKey::outgoing(value, seg.to.round_to_next_inst().inst());
-        let from = self.hints.partition_point(|hint| hint.key < start);
-        self.hints[from..]
-            .iter()
-            .take_while(move |hint| hint.key <= end)
+        let hints = self.hints_for_value(value);
+        let from = hints.partition_point(|hint| hint.key < start);
+        hints[from..].iter().take_while(move |hint| hint.key <= end)
     }
 
     /// Given a live range split, returns whether the left and right sides of
@@ -201,9 +222,10 @@ impl Hints {
         let start = HintKey::incoming(value, seg.from.inst());
         let end = HintKey::outgoing(value, seg.to.round_to_next_inst().inst());
         let mid_key = HintKey::incoming(value, split_at);
-        let mid = self.hints.partition_point(|hint| hint.key < mid_key);
-        let first = mid != 0 && self.hints[mid - 1].key >= start;
-        let second = self.hints.get(mid).is_some_and(|hint| hint.key <= end);
+        let hints = self.hints_for_value(value);
+        let mid = hints.partition_point(|hint| hint.key < mid_key);
+        let first = mid != 0 && hints[mid - 1].key >= start;
+        let second = hints.get(mid).is_some_and(|hint| hint.key <= end);
         (first, second)
     }
 }
