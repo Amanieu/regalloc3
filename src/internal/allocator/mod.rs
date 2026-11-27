@@ -400,7 +400,7 @@ impl Allocator {
         virt_reg_builder: &mut VirtRegBuilder,
         spill_allocator: &mut SpillAllocator,
         split_placement: &SplitPlacement,
-        coalescing: &mut Coalescing,
+        coalescing: &Coalescing,
         stats: &mut Stats,
         options: &Options,
         func: &impl Function,
@@ -511,7 +511,7 @@ struct Context<'a, F, R> {
     virt_reg_builder: &'a mut VirtRegBuilder,
     spill_allocator: &'a mut SpillAllocator,
     split_placement: &'a SplitPlacement,
-    coalescing: &'a mut Coalescing,
+    coalescing: &'a Coalescing,
     stats: &'a mut Stats,
     options: &'a Options,
 }

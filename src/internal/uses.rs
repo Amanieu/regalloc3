@@ -66,7 +66,7 @@ impl Use {
         func: &impl Function,
         reginfo: &impl RegInfo,
         options: &Options,
-        coalescing: &mut Coalescing,
+        coalescing: &Coalescing,
         value: Value,
     ) {
         let block = func.inst_block(self.pos);
@@ -162,7 +162,7 @@ impl Use {
         func: &impl Function,
         reginfo: &impl RegInfo,
         options: &Options,
-        coalescing: &mut Coalescing,
+        coalescing: &Coalescing,
         value: Value,
     ) -> Self {
         debug_assert!(!self.kind.is_def());

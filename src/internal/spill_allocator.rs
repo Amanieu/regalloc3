@@ -149,7 +149,7 @@ impl SpillAllocator {
 
     /// Returns the spill slot that the given value will be spilled to, or
     /// `None` if the value has not been spilled.
-    pub fn value_spillslot(&self, value: Value, coalescing: &mut Coalescing) -> Option<SpillSlot> {
+    pub fn value_spillslot(&self, value: Value, coalescing: &Coalescing) -> Option<SpillSlot> {
         let set = coalescing.set_for_value(value);
         self.sets[set].spilled.then_some(self.sets[set].slot)
     }

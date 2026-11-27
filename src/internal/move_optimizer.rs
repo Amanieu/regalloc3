@@ -104,7 +104,7 @@ impl MoveOptimizer {
         &mut self,
         move_resolver: &mut MoveResolver,
         spill_allocator: &SpillAllocator,
-        coalescing: &mut Coalescing,
+        coalescing: &Coalescing,
         allocations: &mut Allocations,
         stats: &mut Stats,
         func: &impl Function,
@@ -437,7 +437,7 @@ impl StateTracker {
     fn prepare(
         &mut self,
         spill_allocator: &SpillAllocator,
-        coalescing: &mut Coalescing,
+        coalescing: &Coalescing,
         func: &impl Function,
     ) {
         self.value_def_block

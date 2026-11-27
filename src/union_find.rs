@@ -60,6 +60,25 @@ impl<K: EntityRef> UnionFind<K> {
         k
     }
 
+    /// Flattens the table to a depth of 1.
+    ///
+    /// This enables the use of `find_flattened` which can be faster than
+    /// `find`.
+    pub fn flatten(&mut self) {
+        for i in 0..self.table.len() {
+            self.table[i].parent = self.find(self.table[i].parent);
+        }
+    }
+
+    /// Returns the leader after flattening.
+    ///
+    /// Any further union requires flattening again before using this lookup.
+    pub fn find_flattened(&self, k: K) -> K {
+        let leader = self.table[k.index()].parent;
+        debug_assert!(self.table[leader.index()].parent == leader);
+        leader
+    }
+
     /// Merges the two sets containing the given keys, but only if the `unify`
     /// function returns true.
     ///

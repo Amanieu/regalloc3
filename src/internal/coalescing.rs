@@ -109,8 +109,8 @@ impl Coalescing {
     }
 
     /// Returns the `ValueSet` containing the given `Value`.
-    pub fn set_for_value(&mut self, value: Value) -> ValueSet {
-        let leader = self.set_for_value.find(value);
+    pub fn set_for_value(&self, value: Value) -> ValueSet {
+        let leader = self.set_for_value.find_flattened(value);
         ValueSet::new(leader.index())
     }
 
@@ -132,6 +132,10 @@ impl Coalescing {
         for i in 0..self.blocks_by_priority.len() {
             self.coalesce_in_block(self.blocks_by_priority[i], func, value_live_ranges, stats);
         }
+
+        // Flatten the table so that later lookups through set_for_value can use
+        // the faster find_flattened API.
+        self.set_for_value.flatten();
 
         // Convert any SegmentTree back to a vector.
         while let Some((set, tree)) = self.large_sets.pop() {
