@@ -184,11 +184,10 @@ impl Hints {
     pub fn hints_for_value(&self, value: Value) -> &[Hint] {
         let i = value.index();
         let start = self.offsets[i] as usize;
-        let end = self
-            .offsets
-            .get(i + 1)
-            .map(|&offset| offset as usize)
-            .unwrap_or(self.hints.len());
+        let end = match self.offsets.get(i + 1) {
+            Some(&offset) => offset as usize,
+            None => self.hints.len(),
+        };
         &self.hints[start..end]
     }
 

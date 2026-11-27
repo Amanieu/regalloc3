@@ -206,7 +206,7 @@ impl<'a, 'b> RegInfoBuilder<'a, 'b> {
             let new_group_size = self.u.int_in_range(2..=MAX_GROUP_SIZE)?;
             if members.len() >= new_group_size {
                 group_members = self.gen_groups(new_group_size, &members)?;
-                members = vec![];
+                members.clear();
                 group_size = new_group_size;
             }
         }

@@ -54,6 +54,7 @@ impl ConstraintConflict {
     /// Returns the index of the conflicting operand in the original instruction
     /// operand list.
     #[inline]
+    #[must_use]
     pub fn conflicting_operand(&self) -> usize {
         self.operand_idx
     }
@@ -359,7 +360,7 @@ impl<'a, R: RegInfo> ConstraintChecker<'a, R> {
                         Phases::Output => self.fixed_output.extend(self.reginfo.reg_units(reg)),
                         Phases::Both => {
                             self.fixed_input.extend(self.reginfo.reg_units(reg));
-                            self.fixed_output.extend(self.reginfo.reg_units(reg))
+                            self.fixed_output.extend(self.reginfo.reg_units(reg));
                         }
                     }
                     continue;

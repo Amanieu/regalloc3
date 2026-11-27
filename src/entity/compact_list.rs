@@ -111,7 +111,6 @@ impl<T> CompactList<T> {
     /// The original list is not modified.
     ///
     /// Returns an error if the resulting pool length would exceed `u32::MAX`.
-    #[must_use]
     pub fn try_insert_iter_at<I>(
         &self,
         index: usize,

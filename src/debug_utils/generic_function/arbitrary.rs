@@ -866,13 +866,13 @@ impl<'a, 'b, R: RegInfo> FunctionBuilder<'a, 'b, R> {
                         OperandConstraint::Class(
                             self.reginfo.top_level_class(self.func.values[value].bank),
                         ),
-                    )
+                    );
                 }
                 OperandKind::DefGroup(group)
                 | OperandKind::EarlyDefGroup(group)
                 | OperandKind::UseGroup(group) => {
                     // For group operands, expand it into scalar operands.
-                    self.expand_group(inst, conflict.conflicting_operand(), group)?
+                    self.expand_group(inst, conflict.conflicting_operand(), group)?;
                 }
                 OperandKind::NonAllocatable => unreachable!(),
             };
