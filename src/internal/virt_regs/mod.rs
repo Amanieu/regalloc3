@@ -217,6 +217,15 @@ impl VirtRegs {
                 segments.last().unwrap().live_range.to,
             );
             spill_allocator.set_range(set, spillslot_size, live_range_union);
+
+            // Compute weighted spill costs for each use. This can only be done
+            // now after coalescing has completed.
+            for segment in &segments {
+                for u in &mut uses[segment.use_list] {
+                    u.update_spill_cost(func, reginfo, options, coalescing, segment.value);
+                }
+            }
+
             virt_reg_builder.build(
                 bank,
                 func,

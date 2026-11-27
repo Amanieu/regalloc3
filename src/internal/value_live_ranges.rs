@@ -132,7 +132,8 @@ entity_def! {
 
 /// Entry in the linked list of uses for each `Value`.
 struct UseListEntry {
-    u: Use,
+    pos: Inst,
+    kind: UseKind,
     next: PackedOption<UseListIndex>,
 }
 
@@ -793,10 +794,8 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
 
         // Add the use to the linked list of uses for this value.
         self.value_live_ranges.use_list_entries.push(UseListEntry {
-            u: Use {
-                pos: inst,
-                kind: use_kind,
-            },
+            pos: inst,
+            kind: use_kind,
             next: None.into(),
         });
     }
@@ -807,10 +806,8 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
 
         // Add the use to the linked list of uses for this value.
         let next = self.value_live_ranges.use_list_entries.push(UseListEntry {
-            u: Use {
-                pos: inst,
-                kind: use_kind,
-            },
+            pos: inst,
+            kind: use_kind,
             next: None.into(),
         });
         let value_info = self.value_live_ranges.value_info[value]
@@ -903,7 +900,11 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
         let iter = iter::from_fn(|| {
             let entry = &self.value_live_ranges.use_list_entries[head?];
             head = entry.next.expand();
-            Some(entry.u)
+            Some(Use {
+                pos: entry.pos,
+                kind: entry.kind,
+                spill_cost: 0.0,
+            })
         });
         let mut full_use_list = self.uses.add_use_list(iter)?;
         if value_info.fixed_def {

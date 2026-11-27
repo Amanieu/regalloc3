@@ -14,7 +14,7 @@ use crate::internal::reg_matrix::{
 };
 use crate::internal::uses::{Use, UseKind, Uses};
 use crate::internal::value_live_ranges::ValueSet;
-use crate::internal::virt_regs::builder::{normalize_spill_weight, use_spill_cost};
+use crate::internal::virt_regs::builder::normalize_spill_weight;
 use crate::internal::virt_regs::{VirtReg, VirtRegGroup, VirtRegs};
 use crate::reginfo::{PhysReg, RegInfo};
 use crate::{Options, SplitStrategy, Stats};
@@ -192,14 +192,7 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
         for segment in segments {
             for u in &self.uses[segment.use_list] {
                 // Ignore uses with no spill weight.
-                let weight = use_spill_cost(
-                    self.func,
-                    self.reginfo,
-                    self.options,
-                    self.coalescing,
-                    segment.value,
-                    *u,
-                );
+                let weight = u.spill_cost;
                 if weight == 0.0 {
                     continue;
                 }
@@ -1047,14 +1040,7 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
             let mut spill_cost = 0.0;
             for segment in self.virt_regs.segments(vreg) {
                 for &u in &self.uses[segment.use_list] {
-                    spill_cost += use_spill_cost(
-                        self.func,
-                        self.reginfo,
-                        self.options,
-                        self.coalescing,
-                        segment.value,
-                        u,
-                    );
+                    spill_cost += u.spill_cost;
                 }
             }
             trace!("{vreg} is directly spillable with a spill cost of {spill_cost}");
@@ -1484,8 +1470,14 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
                     UseKind::ClassUse { .. } | UseKind::GroupClassUse { .. }
                 ) {
                     debug_assert_eq!(u.pos, inst);
-                    splitter.extracted_uses.push(*u);
-                    u.kind = UseKind::ConstraintConflict {};
+                    let extracted = u.replace_with_constraint_conflict(
+                        self.func,
+                        self.reginfo,
+                        self.options,
+                        self.coalescing,
+                        segment.value,
+                    );
+                    splitter.extracted_uses.push(extracted);
                 }
             }
             self.spill_allocator.spill_segment(value_set, segment);

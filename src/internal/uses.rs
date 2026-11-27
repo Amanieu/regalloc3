@@ -3,10 +3,17 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::ops::{Index, IndexMut, Range};
 
+use super::coalescing::Coalescing;
 use super::live_range::{LiveRangePoint, Slot};
-use crate::RegAllocError;
-use crate::function::{Inst, Value};
-use crate::reginfo::{PhysReg, RegClass};
+use crate::function::{Function, Inst, RematCost, Value};
+use crate::reginfo::{PhysReg, RegClass, RegInfo};
+use crate::{Options, RegAllocError};
+
+/// Cost of a spill/reload of a register from memory.
+const SPILL_RELOAD_COST: f32 = 1.0;
+
+/// Cost of a move between 2 registers.
+const MOVE_COST: f32 = 0.5;
 
 /// A `Use` describes the way a value is used in a live range.
 ///
@@ -24,6 +31,10 @@ pub struct Use {
 
     /// How the value is used in the instruction.
     pub kind: UseKind,
+
+    /// Weighted spill cost for the owning SSA value. Initialized after
+    /// coalescing and refreshed whenever the kind changes.
+    pub spill_cost: f32,
 }
 
 impl Use {
@@ -46,6 +57,119 @@ impl Use {
             UseKind::BlockparamIn { .. } => inst.slot(Slot::Boundary),
             UseKind::BlockparamOut { .. } => inst.next().slot(Slot::Boundary),
         }
+    }
+
+    /// Updates the frequency-weighted spill cost of a use, including transfers
+    /// across block-parameter edges which could not be coalesced.
+    pub(crate) fn update_spill_cost(
+        &mut self,
+        func: &impl Function,
+        reginfo: &impl RegInfo,
+        options: &Options,
+        coalescing: &mut Coalescing,
+        value: Value,
+    ) {
+        let block = func.inst_block(self.pos);
+        let mut block_freq = func.block_frequency(block);
+        let spill_cost = match self.kind {
+            // Fixed uses/defs are simple: just pay the cost of the
+            // spill/reload, except if reg represents a memory location.
+            UseKind::FixedDef { reg } | UseKind::FixedUse { reg } => {
+                if reginfo.is_memory(reg) {
+                    0.0
+                } else {
+                    SPILL_RELOAD_COST
+                }
+            }
+
+            // Some instructions can directly accept stack operands, use the
+            // class spill cost to determine how much this costs.
+            UseKind::ClassUse { slot: _, class }
+            | UseKind::ClassDef { slot: _, class }
+            | UseKind::GroupClassUse {
+                slot: _,
+                class,
+                group_index: _,
+            }
+            | UseKind::GroupClassDef {
+                slot: _,
+                class,
+                group_index: _,
+            } => reginfo.class_spill_cost(class),
+
+            // Tied uses and constraint conflicts involve a move from one vreg
+            // to another.
+            //
+            // By allocating this to a register instead of a spill slot we can
+            // use a register-register move which is cheaper than memory access.
+            UseKind::TiedUse {
+                use_slot: _,
+                def_slot: _,
+                class: _,
+                group_index: _,
+            }
+            | UseKind::ConstraintConflict {} => SPILL_RELOAD_COST - MOVE_COST,
+
+            // Block parameters involve a move when the corresponding value is
+            // not part of the same value set, meaning that coalescing has
+            // determined that they cannot share the same register or spill
+            // slot.
+            UseKind::BlockparamIn { blockparam_idx } => {
+                debug_assert_eq!(func.block_params(block)[blockparam_idx as usize], value);
+                let value_set = coalescing.set_for_value(value);
+
+                // For incoming block parameters, the move appears in
+                // predecessor blocks, so we need to use the sum of block
+                // frequencies of all predecessor blocks where the corresponding
+                // outgoing block parameter is from a different value set.
+                block_freq = 0.0;
+                for &pred in func.block_preds(block) {
+                    let source = func.jump_blockparams(pred)[blockparam_idx as usize];
+                    if coalescing.set_for_value(source) == value_set {
+                        continue;
+                    }
+                    block_freq += func.block_frequency(pred);
+                }
+
+                SPILL_RELOAD_COST - MOVE_COST
+            }
+            UseKind::BlockparamOut { dest } => {
+                if coalescing.set_for_value(value) == coalescing.set_for_value(dest) {
+                    self.spill_cost = 0.0;
+                    return;
+                }
+                SPILL_RELOAD_COST - MOVE_COST
+            }
+        };
+
+        let spill_cost = if let Some((cost, _class)) = func.can_rematerialize(value) {
+            let scale = match cost {
+                RematCost::CheaperThanMove => options.direct_remat_cheaper_than_move_cost_scale,
+                RematCost::CheaperThanLoad => options.direct_remat_cheaper_than_load_cost_scale,
+            };
+            spill_cost * scale
+        } else if func.can_indirectly_rematerialize(value).is_some() {
+            spill_cost * options.indirect_remat_cost_scale
+        } else {
+            spill_cost
+        };
+        self.spill_cost = spill_cost * block_freq;
+    }
+
+    /// Replaces an extracted use with the move that supplies it and returns the original use.
+    pub(crate) fn replace_with_constraint_conflict(
+        &mut self,
+        func: &impl Function,
+        reginfo: &impl RegInfo,
+        options: &Options,
+        coalescing: &mut Coalescing,
+        value: Value,
+    ) -> Self {
+        debug_assert!(!self.kind.is_def());
+        let original = *self;
+        self.kind = UseKind::ConstraintConflict {};
+        self.update_spill_cost(func, reginfo, options, coalescing, value);
+        original
     }
 }
 

@@ -27,7 +27,7 @@ use rustc_hash::FxBuildHasher;
 use crate::RegAllocError;
 use crate::entity::CompactList;
 use crate::entity::packed_option::ReservedValue;
-use crate::function::{Function, Inst, OperandKind, RematCost, Value};
+use crate::function::{Function, Inst, OperandKind, Value};
 use crate::internal::coalescing::Coalescing;
 use crate::internal::hints::Hints;
 use crate::internal::live_range::{LiveRangeSegment, Slot, ValueSegment};
@@ -56,107 +56,6 @@ pub fn normalize_spill_weight(spill_cost: f32, num_insts: u32, options: &Options
     // and infinity for irreducible ones. Even an overflowing ordinary weight
     // must remain below both priorities.
     weight.min(f32::MAX.next_down())
-}
-
-/// Cost of a spill/reload of a register from memory.
-const SPILL_RELOAD_COST: f32 = 1.0;
-
-/// Cost of a move between 2 registers.
-const MOVE_COST: f32 = 0.5;
-
-/// Computes the frequency-weighted spill cost of a use, including transfers
-/// across block-parameter edges which could not be coalesced.
-pub(crate) fn use_spill_cost(
-    func: &impl Function,
-    reginfo: &impl RegInfo,
-    options: &Options,
-    coalescing: &mut Coalescing,
-    value: Value,
-    u: Use,
-) -> f32 {
-    let block = func.inst_block(u.pos);
-    let mut block_freq = func.block_frequency(block);
-    let spill_cost = match u.kind {
-        // Fixed uses/defs are simple: just pay the cost of the
-        // spill/reload, except if reg represents a memory location.
-        UseKind::FixedDef { reg } | UseKind::FixedUse { reg } => {
-            if reginfo.is_memory(reg) {
-                0.0
-            } else {
-                SPILL_RELOAD_COST
-            }
-        }
-
-        // Some instructions can directly accept stack operands, use the
-        // class spill cost to determine how much this costs.
-        UseKind::ClassUse { slot: _, class }
-        | UseKind::ClassDef { slot: _, class }
-        | UseKind::GroupClassUse {
-            slot: _,
-            class,
-            group_index: _,
-        }
-        | UseKind::GroupClassDef {
-            slot: _,
-            class,
-            group_index: _,
-        } => reginfo.class_spill_cost(class),
-
-        // Tied uses and constraint conflicts involve a move from one vreg
-        // to another.
-        //
-        // By allocating this to a register instead of a spill slot we can
-        // use a register-register move which is cheaper than memory access.
-        UseKind::TiedUse {
-            use_slot: _,
-            def_slot: _,
-            class: _,
-            group_index: _,
-        }
-        | UseKind::ConstraintConflict {} => SPILL_RELOAD_COST - MOVE_COST,
-
-        // Block parameters involve a move when the corresponding value is not
-        // part of the same value set, meaning that coalescing has determined
-        // that they cannot share the same register or spill slot.
-        UseKind::BlockparamIn { blockparam_idx } => {
-            debug_assert_eq!(func.block_params(block)[blockparam_idx as usize], value);
-            let value_set = coalescing.set_for_value(value);
-
-            // For incoming block parameters, the move appears in predecessor
-            // blocks, so we need to use the sum of block frequencies of all
-            // predecessor blocks where the corresponding outgoing block
-            // parameter is from a different value set.
-            block_freq = 0.0;
-            for &pred in func.block_preds(block) {
-                let source = func.jump_blockparams(pred)[blockparam_idx as usize];
-                if coalescing.set_for_value(source) == value_set {
-                    continue;
-                }
-                block_freq += func.block_frequency(pred);
-            }
-
-            SPILL_RELOAD_COST - MOVE_COST
-        }
-        UseKind::BlockparamOut { dest } => {
-            if coalescing.set_for_value(value) == coalescing.set_for_value(dest) {
-                return 0.0;
-            }
-            SPILL_RELOAD_COST - MOVE_COST
-        }
-    };
-
-    let spill_cost = if let Some((cost, _class)) = func.can_rematerialize(value) {
-        let scale = match cost {
-            RematCost::CheaperThanMove => options.direct_remat_cheaper_than_move_cost_scale,
-            RematCost::CheaperThanLoad => options.direct_remat_cheaper_than_load_cost_scale,
-        };
-        spill_cost * scale
-    } else if func.can_indirectly_rematerialize(value).is_some() {
-        spill_cost * options.indirect_remat_cost_scale
-    } else {
-        spill_cost
-    };
-    spill_cost * block_freq
 }
 
 /// Utility type for building a virtual register from value live ranges.
@@ -618,24 +517,29 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
                                 } else {
                                     (start_use_idx, start_value, segments[start_seg_idx].use_list)
                                 };
-                            let conflict_use = self.uses[conflict_idx];
-                            debug_assert!(!conflict_use.kind.is_def());
-
                             // Remove the `Use` from the segment and split it
                             // off into a separate virtual register.
                             let blockparam_idx = match self.uses[conflict_use_list].first() {
                                 Some(&Use {
                                     pos,
                                     kind: UseKind::BlockparamIn { blockparam_idx },
+                                    spill_cost: _,
                                 }) if pos == start_pos => Some(blockparam_idx),
                                 _ => None,
                             };
+                            let conflict_use = self.uses[conflict_idx]
+                                .replace_with_constraint_conflict(
+                                    self.func,
+                                    self.reginfo,
+                                    self.options,
+                                    self.coalescing,
+                                    conflict_value,
+                                );
                             self.conflicting_uses.push((
                                 conflict_value,
                                 conflict_use,
                                 blockparam_idx,
                             ));
-                            self.uses[conflict_idx].kind = UseKind::ConstraintConflict {};
                         } else {
                             // Prefer to align the split close to the use that
                             // is harder to allocate a register for. We estimate
@@ -701,7 +605,15 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
             // at the same instruction. It's impossible to have conflicts with
             // multiple values since the values would not have been coalesced in
             // that case.
-            let (value, Use { pos, kind: _ }, blockparam_idx) = uses[0];
+            let (
+                value,
+                Use {
+                    pos,
+                    kind: _,
+                    spill_cost: _,
+                },
+                blockparam_idx,
+            ) = uses[0];
             debug_assert!(uses.iter().all(|&u| u.0 == value));
 
             trace!("Processing conflicting uses of {value} at {pos}");
@@ -739,9 +651,20 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
                 // just mark the segment as being live-in.
                 let mut use_list = self.uses.add_use_list(
                     blockparam_idx
-                        .map(|blockparam_idx| Use {
-                            pos,
-                            kind: UseKind::BlockparamIn { blockparam_idx },
+                        .map(|blockparam_idx| {
+                            let mut u = Use {
+                                pos,
+                                kind: UseKind::BlockparamIn { blockparam_idx },
+                                spill_cost: 0.0,
+                            };
+                            u.update_spill_cost(
+                                self.func,
+                                self.reginfo,
+                                self.options,
+                                self.coalescing,
+                                value,
+                            );
+                            u
                         })
                         .into_iter()
                         .chain(
@@ -881,23 +804,11 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
             let mut total_spill_cost = 0.0;
             for seg in segments {
                 for u in &self.uses[seg.use_list] {
-                    let spill_cost = use_spill_cost(
-                        self.func,
-                        self.reginfo,
-                        self.options,
-                        self.coalescing,
-                        seg.value,
-                        *u,
-                    );
-                    if spill_cost == 0.0 {
-                        // Fast path for spill cost of 0.
-                        continue;
-                    }
                     trace!(
-                        "Use of {} at {} ({}) has weighted spill cost {spill_cost}",
-                        seg.value, u.pos, u.kind,
+                        "Use of {} at {} ({}) has weighted spill cost {}",
+                        seg.value, u.pos, u.kind, u.spill_cost
                     );
-                    total_spill_cost += spill_cost;
+                    total_spill_cost += u.spill_cost;
                 }
             }
 
