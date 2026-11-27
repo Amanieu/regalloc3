@@ -12,6 +12,9 @@ use crate::entity::packed_option::PackedOption;
 use crate::function::Value;
 use crate::reginfo::{MAX_REG_UNITS, MAX_UNITS_PER_REG, PhysReg, RegInfo, RegUnit};
 
+/// Walk short gaps linearly, then seek past widely separated reservations.
+const MAX_LINEAR_ADVANCES: usize = 8;
+
 /// The kind of interference detected.
 #[derive(Debug, Clone, Copy)]
 pub enum InterferenceKind {
@@ -136,8 +139,14 @@ impl UnitReservations {
         'outer: for segment in segments {
             // Skip live range reservations that end before the start of the
             // current segment.
+            let mut advances = 0;
             while current_entry.0 <= segment.live_range().from {
-                // TODO(perf): Integrate with btree to seek more efficiently.
+                if advances == MAX_LINEAR_ADVANCES {
+                    iter = self
+                        .btree
+                        .iter_from(Bound::Excluded(segment.live_range().from));
+                }
+                advances += 1;
                 match iter.next() {
                     Some(entry) => current_entry = entry,
                     None => return ControlFlow::Continue(()),
@@ -510,7 +519,7 @@ impl<'a> UnitInterferenceForwardCursor<'a> {
         segment: &S,
         unit: RegUnit,
         full_results: bool,
-        reservations: &UnitReservations,
+        reservations: &'a UnitReservations,
         stats: &mut Stats,
         mut f: impl FnMut(Interference<S>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
@@ -524,8 +533,14 @@ impl<'a> UnitInterferenceForwardCursor<'a> {
 
         // Skip live range reservations that end before the start of the
         // current segment.
+        let mut advances = 0;
         while inner.current_entry.0 <= segment.live_range().from {
-            // TODO(perf): Integrate with btree to seek more efficiently.
+            if advances == MAX_LINEAR_ADVANCES {
+                inner.iter = reservations
+                    .btree
+                    .iter_from(Bound::Excluded(segment.live_range().from));
+            }
+            advances += 1;
             match inner.iter.next() {
                 Some((key, &value)) => inner.current_entry = (key, value),
                 None => {
@@ -642,7 +657,7 @@ struct UnitInterferenceBackwardCursor<'a> {
     /// The next entry to check for interfereence.
     current_entry: (LiveRangePoint, Entry),
 
-    /// B-Tree cursor pointing after `current_entry`.
+    /// B-Tree cursor positioned at `current_entry`.
     cursor: Cursor<'a, LiveRangePoint, Entry>,
 }
 
@@ -652,7 +667,7 @@ impl<'a> UnitInterferenceBackwardCursor<'a> {
         segment: &S,
         unit: RegUnit,
         full_results: bool,
-        reservations: &UnitReservations,
+        reservations: &'a UnitReservations,
         stats: &mut Stats,
         mut f: impl FnMut(Interference<S>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
@@ -666,8 +681,21 @@ impl<'a> UnitInterferenceBackwardCursor<'a> {
 
         // Skip live range reservations that start after the end of the
         // current segment.
+        let mut advances = 0;
         while inner.current_entry.1.from >= segment.live_range().to {
-            // TODO(perf): Integrate with btree to seek more efficiently.
+            if advances == MAX_LINEAR_ADVANCES {
+                let to = segment.live_range().to;
+                inner.cursor = reservations.btree.cursor_at(Bound::Included(to));
+                // Reservations are keyed by end. The current reservation ends
+                // after `to`, so the seek has a result. Keep it if it starts
+                // before `to`; otherwise its predecessor is the candidate.
+                let (key, &entry) = inner.cursor.entry().unwrap();
+                if entry.from < to {
+                    inner.current_entry = (key, entry);
+                    break;
+                }
+            }
+            advances += 1;
             if inner.cursor.prev() {
                 let (key, &value) = inner.cursor.entry().unwrap();
                 inner.current_entry = (key, value);
