@@ -181,7 +181,7 @@ impl Hints {
         Ok(())
     }
 
-    fn hints_for_value(&self, value: Value) -> &[Hint] {
+    pub fn hints_for_value(&self, value: Value) -> &[Hint] {
         let i = value.index();
         let start = self.offsets[i] as usize;
         let end = self
@@ -192,11 +192,6 @@ impl Hints {
         &self.hints[start..end]
     }
 
-    /// Quickly checks whether the given value has a fixed-register hint.
-    pub fn has_fixed_hint(&self, value: Value) -> bool {
-        !self.hints_for_value(value).is_empty()
-    }
-
     /// Returns an iterator over all the fixed-register hints covered by the
     /// given live range segment.
     pub fn hints_for_segment(
@@ -204,11 +199,7 @@ impl Hints {
         value: Value,
         seg: LiveRangeSegment,
     ) -> impl Iterator<Item = &Hint> + '_ {
-        let start = HintKey::incoming(value, seg.from.inst());
-        let end = HintKey::outgoing(value, seg.to.round_to_next_inst().inst());
-        let hints = self.hints_for_value(value);
-        let from = hints.partition_point(|hint| hint.key < start);
-        hints[from..].iter().take_while(move |hint| hint.key <= end)
+        hints_for_segment(self.hints_for_value(value), value, seg)
     }
 
     /// Given a live range split, returns whether the left and right sides of
@@ -228,4 +219,16 @@ impl Hints {
         let second = hints.get(mid).is_some_and(|hint| hint.key <= end);
         (first, second)
     }
+}
+
+/// Filters a single value's sorted hints to the given segment.
+pub fn hints_for_segment(
+    hints: &[Hint],
+    value: Value,
+    seg: LiveRangeSegment,
+) -> impl Iterator<Item = &Hint> {
+    let start = HintKey::incoming(value, seg.from.inst());
+    let end = HintKey::outgoing(value, seg.to.round_to_next_inst().inst());
+    let from = hints.partition_point(|hint| hint.key < start);
+    hints[from..].iter().take_while(move |hint| hint.key <= end)
 }

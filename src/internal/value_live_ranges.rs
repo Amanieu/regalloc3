@@ -25,7 +25,7 @@ use core::ops::{Index, IndexMut};
 use smallvec::SmallVec;
 
 use super::allocations::Allocations;
-use super::hints::Hints;
+use super::hints::{Hint, Hints, hints_for_segment};
 use super::live_range::{LiveRangeSegment, Slot, ValueSegment};
 use super::reg_matrix::RegMatrix;
 use super::uses::{Use, UseKind, Uses};
@@ -63,6 +63,34 @@ struct ValueSetData {
     ///
     /// The live ranges of these segments are guaranteed not to overlap.
     segments: SmallVec<[ValueSegment; 4]>,
+}
+
+impl ValueSetData {
+    /// Records a finished segment and marks whether it contains a
+    /// fixed-register hint.
+    fn record_segment(
+        &mut self,
+        mut segment: ValueSegment,
+        uses: &Uses,
+        value_hints: &[Hint],
+        empty_segments: &mut Vec<ValueSegment>,
+        stats: &mut Stats,
+    ) {
+        if segment.live_range.is_empty() {
+            segment.dump(uses);
+            empty_segments.push(segment);
+            return;
+        }
+        if hints_for_segment(value_hints, segment.value, segment.live_range)
+            .next()
+            .is_some()
+        {
+            segment.use_list.set_fixedhint(true);
+        }
+        segment.dump(uses);
+        self.segments.push(segment);
+        stat!(stats, value_segments);
+    }
 }
 
 /// Information about an input value to an instruction whose register is reused
@@ -854,12 +882,6 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
             }
         }
 
-        if last_block == def_block {
-            stat!(self.stats, local_values);
-        } else {
-            stat!(self.stats, global_values);
-        }
-
         trace!("Live-in/def blocks: {:?}", self.value_live_ranges.live_in);
         trace!("Live-out blocks: {:?}", self.value_live_ranges.live_out);
 
@@ -874,7 +896,6 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
         };
 
         trace!("Building live range segments for {value}");
-        let has_fixed_hint = self.hints.has_fixed_hint(value);
 
         // Get the sorted list of all uses for this value by walking the linked
         // list that we previously built.
@@ -890,6 +911,7 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
         }
 
         // Start with an initial segment containing just the definition.
+        let value_set = ValueSet::from_value(value);
         let mut segment = ValueSegment {
             live_range: value_info.def_range,
             use_list: full_use_list,
@@ -897,14 +919,49 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
         };
         let def_block = self.func.inst_block(segment.first_inst());
 
+        // Fast path if a segment only spans a single block. Since uses are in
+        // instruction order we can just check whether the last use is in the
+        // same block as the definition.
+        let uses = &self.uses[full_use_list];
+        let last = uses.last().unwrap();
+        if self.func.inst_block(last.pos) == def_block {
+            stat!(self.stats, local_values);
+
+            // Match the return extension in calc_block_live_in_out.
+            if !last.kind.is_def()
+                && self.func.terminator_kind(last.pos) == Some(TerminatorKind::Ret)
+            {
+                segment.live_range.to = last.pos.next().slot(Slot::Boundary);
+            } else {
+                // Operands at the same instruction can end at different slots.
+                for u in uses[1..].iter().rev().take_while(|u| u.pos == last.pos) {
+                    segment.live_range.to = segment.live_range.to.max(u.end_point());
+                }
+            }
+
+            let value_hints = self.hints.hints_for_value(value);
+            let dest = &mut self.value_live_ranges.value_sets[value_set];
+            debug_assert!(dest.segments.is_empty());
+            dest.record_segment(
+                segment,
+                self.uses,
+                value_hints,
+                self.empty_segments,
+                self.stats,
+            );
+            return Ok(());
+        }
+
         // Calculate the set of blocks in which the value is live-in or
         // live-out.
+        stat!(self.stats, global_values);
         let last_block = self.calc_block_live_in_out(full_use_list, def_block);
+        let value_hints = self.hints.hints_for_value(value);
+        let dest = &mut self.value_live_ranges.value_sets[value_set];
+        debug_assert!(dest.segments.is_empty());
 
         // Iterate over all uses and try to add them to the segment. Split up
         // segments where there is a gap in the live range.
-        let segments = &mut self.value_live_ranges.value_sets[ValueSet::from_value(value)].segments;
-        debug_assert!(segments.is_empty());
         let mut next_non_liveout_block =
             self.value_live_ranges.live_out.next_absent_from(def_block);
         for use_idx in full_use_list.iter().skip(1) {
@@ -944,25 +1001,13 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
                     segment.use_list.set_liveout(true);
                 }
 
-                // Add the segment to the list. Also determine whether it holds
-                // a fixed register hint.
-                if segment.live_range.is_empty() {
-                    segment.dump(self.uses);
-                    self.empty_segments.push(segment);
-                } else {
-                    if has_fixed_hint {
-                        if self
-                            .hints
-                            .hints_for_segment(value, segment.live_range)
-                            .next()
-                            .is_some()
-                        {
-                            segment.use_list.set_fixedhint(true);
-                        }
-                    }
-                    segment.dump(self.uses);
-                    segments.push(segment);
-                }
+                dest.record_segment(
+                    segment,
+                    self.uses,
+                    value_hints,
+                    self.empty_segments,
+                    self.stats,
+                );
 
                 // Skip over any dead blocks to find the next live block.
                 let next_live_block = self
@@ -1021,25 +1066,13 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
                 segment.use_list.set_liveout(true);
             }
 
-            // Add the segment to the list. Also determine whether it holds
-            // a fixed register hint.
-            if segment.live_range.is_empty() {
-                segment.dump(self.uses);
-                self.empty_segments.push(segment);
-            } else {
-                if has_fixed_hint {
-                    if self
-                        .hints
-                        .hints_for_segment(value, segment.live_range)
-                        .next()
-                        .is_some()
-                    {
-                        segment.use_list.set_fixedhint(true);
-                    }
-                }
-                segment.dump(self.uses);
-                segments.push(segment);
-            }
+            dest.record_segment(
+                segment,
+                self.uses,
+                value_hints,
+                self.empty_segments,
+                self.stats,
+            );
 
             // If this was the last block, we're done.
             if next_non_liveout_block >= last_block {
@@ -1071,7 +1104,6 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
             segment.use_list.set_livein(true);
         }
 
-        stat!(self.stats, value_segments, segments.len());
         Ok(())
     }
 }
