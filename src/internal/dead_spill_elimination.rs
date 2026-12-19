@@ -13,13 +13,21 @@ use core::debug_assert_matches;
 
 use super::allocations::Allocations;
 use super::move_resolver::{Edit, MoveResolver};
-use super::spill_allocator::SpillAllocator;
 use crate::Stats;
 use crate::entity::{EntitySet, SecondaryMap};
 use crate::function::{Block, Function, Inst, OperandKind};
 use crate::output::{Allocation, AllocationKind, SpillSlot};
 
 pub struct DeadSpillElimination {
+    /// Whether the pass ran for the current function.
+    ///
+    /// If the pass is disabled then we know all spill slots are still live, and
+    /// none of the fields below need to be updated.
+    enabled: bool,
+
+    /// Slots written by instructions or surviving edits in the final pass.
+    used_spillslots: EntitySet<SpillSlot>,
+
     /// Spill slots that are live at the end of each block.
     block_live_out: SecondaryMap<Block, EntitySet<SpillSlot>>,
 
@@ -39,6 +47,8 @@ pub struct DeadSpillElimination {
 impl DeadSpillElimination {
     pub fn new() -> Self {
         Self {
+            enabled: false,
+            used_spillslots: EntitySet::new(),
             block_live_out: SecondaryMap::new(),
             blocks_to_process: BinaryHeap::new(),
             blocks_in_queue: EntitySet::new(),
@@ -46,16 +56,30 @@ impl DeadSpillElimination {
         }
     }
 
+    /// Whether an allocated slot still needs storage.
+    #[inline]
+    pub fn is_spillslot_used(&self, slot: SpillSlot) -> bool {
+        !self.enabled || self.used_spillslots.contains(slot)
+    }
+
     pub fn run(
         &mut self,
         move_resolver: &mut MoveResolver,
-        spill_allocator: &SpillAllocator,
+        num_spillslots: usize,
         allocations: &Allocations,
         stats: &mut Stats,
         func: &impl Function,
+        enabled: bool,
     ) {
-        // Nothing to do if there are no spillslots.
-        let num_spillslots = spill_allocator.stack_layout.num_spillslots();
+        self.enabled = enabled;
+        if !enabled {
+            // Move optimization only eliminates redundant writes, so every
+            // allocated slot still needs storage.
+            stat!(stats, final_spillslots, num_spillslots);
+            return;
+        }
+
+        self.used_spillslots.clear_and_resize(num_spillslots);
         if num_spillslots == 0 {
             return;
         }
@@ -83,11 +107,12 @@ impl DeadSpillElimination {
             self.propagate_to_preds(block, func);
         }
 
-        // Then perform a final pass which actually removes dead edits.
+        // Remove dead edits and record spill slots that still need storage.
         for block in func.blocks().rev() {
             trace!("Optimizing {block}...");
             self.process_block(block, move_resolver, allocations, stats, func, true);
         }
+        stat!(stats, final_spillslots, self.used_spillslots.count());
     }
 
     /// Unions our live-in into predecessors' live-out and re-queues any blocks
@@ -113,7 +138,7 @@ impl DeadSpillElimination {
         allocations: &Allocations,
         stats: &mut Stats,
         func: &impl Function,
-        delete_dead_edits: bool,
+        final_pass: bool,
     ) {
         self.live.clone_from(&self.block_live_out[block]);
         trace!("Live-out at end of {block}: {:?}", self.live);
@@ -123,7 +148,7 @@ impl DeadSpillElimination {
 
         // Process instructions within the block in reverse.
         for inst in insts.iter().rev() {
-            self.process_inst(inst, allocations, func);
+            self.process_inst(inst, allocations, func, final_pass);
 
             // Process any edits located before this instruction.
             while let Some(last) = edits.last_mut() {
@@ -132,7 +157,7 @@ impl DeadSpillElimination {
                 }
 
                 if let Some(edit) = last.1 {
-                    if !self.process_edit(edit, allocations) && delete_dead_edits {
+                    if !self.process_edit(edit, allocations, final_pass) && final_pass {
                         trace!("Eliminating dead spill at {}: {edit}", last.0);
 
                         // Edits are only removed on the final pass when we are
@@ -156,97 +181,110 @@ impl DeadSpillElimination {
         trace!("Live-in at start of {block}: {:?}", self.live);
     }
 
-    fn process_inst(&mut self, inst: Inst, allocations: &Allocations, func: &impl Function) {
+    fn process_inst(
+        &mut self,
+        inst: Inst,
+        allocations: &Allocations,
+        func: &impl Function,
+        final_pass: bool,
+    ) {
         trace!("Processing {inst}");
         let operands = func.inst_operands(inst);
         let operand_allocs = allocations.inst_allocations(inst);
 
+        // Process definitions before uses in case they share an allocation.
         for (&op, &alloc) in operands.iter().zip(operand_allocs) {
-            if let AllocationKind::SpillSlot(slot) = alloc.kind() {
-                match op.kind() {
-                    OperandKind::Def(_) | OperandKind::EarlyDef(_) => self.live.remove(slot),
-                    OperandKind::DefGroup(_) | OperandKind::EarlyDefGroup(_) => {
-                        debug_assert_matches!(alloc.kind(), AllocationKind::PhysReg(_));
-                    }
-                    OperandKind::Use(_)
-                    | OperandKind::UseGroup(_)
-                    | OperandKind::NonAllocatable => {}
+            match op.kind() {
+                OperandKind::Def(_) | OperandKind::EarlyDef(_) => {
+                    self.handle_live_write(alloc, final_pass);
                 }
+                OperandKind::DefGroup(_) | OperandKind::EarlyDefGroup(_) => {
+                    debug_assert_matches!(alloc.kind(), AllocationKind::PhysReg(_));
+                }
+                OperandKind::Use(_) | OperandKind::UseGroup(_) | OperandKind::NonAllocatable => {}
             }
         }
 
         for (&op, &alloc) in operands.iter().zip(operand_allocs) {
-            if let AllocationKind::SpillSlot(slot) = alloc.kind() {
-                match op.kind() {
-                    OperandKind::Use(_) => self.live.insert(slot),
-                    OperandKind::UseGroup(_) => {
-                        debug_assert_matches!(alloc.kind(), AllocationKind::PhysReg(_));
-                    }
-                    OperandKind::Def(_)
-                    | OperandKind::EarlyDef(_)
-                    | OperandKind::DefGroup(_)
-                    | OperandKind::EarlyDefGroup(_)
-                    | OperandKind::NonAllocatable => {}
+            match op.kind() {
+                OperandKind::Use(_) => self.mark_live(alloc),
+                OperandKind::UseGroup(_) => {
+                    debug_assert_matches!(alloc.kind(), AllocationKind::PhysReg(_));
                 }
+                OperandKind::Def(_)
+                | OperandKind::EarlyDef(_)
+                | OperandKind::DefGroup(_)
+                | OperandKind::EarlyDefGroup(_)
+                | OperandKind::NonAllocatable => {}
             }
         }
     }
 
     /// Returns false if the edit is dead and can be removed.
-    fn process_edit(&mut self, edit: Edit, allocations: &Allocations) -> bool {
+    fn process_edit(&mut self, edit: Edit, allocations: &Allocations, final_pass: bool) -> bool {
         trace!("Processing edit {edit}");
         match edit {
             Edit::Move { to, from, value: _ } => {
-                if self.is_dead_spillslot_write(to) {
+                if !self.is_live(to) {
                     return false;
                 }
-                self.clear_spillslot(to);
-                self.mark_spillslot(from);
+                self.handle_live_write(to, final_pass);
+                self.mark_live(from);
             }
             Edit::Rematerialize { to, value: _ } => {
-                if self.is_dead_spillslot_write(to) {
+                if !self.is_live(to) {
                     return false;
                 }
-                self.clear_spillslot(to);
+                self.handle_live_write(to, final_pass);
             }
             Edit::IndirectRematerialize {
                 to,
                 value: _,
                 inputs,
             } => {
-                if self.is_dead_spillslot_write(to) {
+                if !self.is_live(to) {
                     return false;
                 }
-                self.clear_spillslot(to);
+                self.handle_live_write(to, final_pass);
                 for &input in inputs.as_slice(&allocations.remat_inputs) {
                     // Inputs can only have Use/UseGroup/NonAllocatable inputs,
                     // and only the first can resolve to spillslots.
-                    self.mark_spillslot(input);
+                    self.mark_live(input);
                 }
             }
-            Edit::EmergencyReload { to: _, from } => {
-                self.live.insert(from);
+            Edit::EmergencyReload { to, from } => {
+                self.handle_live_write(Allocation::reg(to), final_pass);
+                self.mark_live(Allocation::spillslot(from));
             }
-            Edit::EmergencySpill { to, from: _ } => {
-                self.live.remove(to);
+            Edit::EmergencySpill { to, from } => {
+                self.handle_live_write(Allocation::spillslot(to), final_pass);
+                self.mark_live(Allocation::reg(from));
             }
         }
         true
     }
 
-    fn is_dead_spillslot_write(&self, alloc: Allocation) -> bool {
-        matches!(alloc.kind(), AllocationKind::SpillSlot(slot) if !self.live.contains(slot))
+    fn is_live(&self, alloc: Allocation) -> bool {
+        match alloc.kind() {
+            // We don't track register liveness in this pass.
+            AllocationKind::PhysReg(_) => true,
+            AllocationKind::SpillSlot(slot) => self.live.contains(slot),
+        }
     }
 
-    fn mark_spillslot(&mut self, alloc: Allocation) {
+    fn mark_live(&mut self, alloc: Allocation) {
         if let AllocationKind::SpillSlot(slot) = alloc.kind() {
             self.live.insert(slot);
         }
     }
 
-    fn clear_spillslot(&mut self, alloc: Allocation) {
+    fn handle_live_write(&mut self, alloc: Allocation, final_pass: bool) {
         if let AllocationKind::SpillSlot(slot) = alloc.kind() {
             self.live.remove(slot);
+            // Record all spillslots that are actually written to.
+            if final_pass {
+                self.used_spillslots.insert(slot);
+            }
         }
     }
 }

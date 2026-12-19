@@ -51,9 +51,7 @@ struct CheckerState {
 impl CheckerState {
     fn new(output: &Output<'_, impl Function, impl RegInfo>) -> Self {
         Self {
-            unit_values: SparseMap::with_max_index(
-                output.stack_layout().num_spillslots() + MAX_REG_UNITS,
-            ),
+            unit_values: SparseMap::with_max_index(output.num_spillslots() + MAX_REG_UNITS),
         }
     }
 
@@ -177,6 +175,7 @@ struct Context<'a, F, R> {
     block_entry_state: SecondaryMap<Block, Option<CheckerState>>,
     state: CheckerState,
     evicted: SparseMap<SpillSlot, EvictedReg>,
+    referenced_spillslots: EntitySet<SpillSlot>,
     blockparams_to_insert: Vec<(AllocationUnit, Value)>,
     def_units: EntitySet<AllocationUnit>,
     early_reused_operands: Vec<usize>,
@@ -189,8 +188,6 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
     /// Top-level function for the checker.
     fn check_function(&mut self) -> Result<()> {
         trace!("Checking register allocator output...");
-
-        self.check_stack()?;
 
         // Start with an empty state on each entry point and keep visiting
         // blocks as long as their initial state has changed.
@@ -207,39 +204,17 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
             self.check_block(block)?;
         }
 
+        // Check that every live spill slot is referenced.
+        ensure!(
+            self.referenced_spillslots
+                .iter()
+                .eq(self.output.spillslots().map(|(slot, _)| slot)),
+            "Reported spill slots differ from those referenced by the output: {:?}",
+            self.referenced_spillslots
+        );
+
         trace!("Check complete");
 
-        Ok(())
-    }
-
-    /// Checks the stack layout and spill slot definitions.
-    fn check_stack(&self) -> Result<()> {
-        let stack_layout = self.output.stack_layout();
-        let mut ranges = Vec::new();
-        for slot in stack_layout.spillslots() {
-            let Some((offset, size)) = stack_layout.spillslot_layout(slot) else {
-                continue;
-            };
-            ensure!(
-                offset.is_multiple_of(size.bytes()),
-                "{slot} offset {offset} is not aligned to size {size}"
-            );
-            let Some(end) = offset.checked_add(size.bytes()) else {
-                bail!("{slot} offset {offset} plus size {size} overflows");
-            };
-            ensure!(
-                end <= stack_layout.spillslot_area_size(),
-                "{slot} ends at {end} which exceeds spill area size {}",
-                stack_layout.spillslot_area_size()
-            );
-            ranges.push((offset, end, slot));
-        }
-        ranges.sort_unstable_by_key(|&(offset, _, _)| offset);
-        for pair in ranges.windows(2) {
-            let (_, end, slot) = pair[0];
-            let (next_offset, _, next_slot) = pair[1];
-            ensure!(end <= next_offset, "{slot} overlaps {next_slot}");
-        }
         Ok(())
     }
 
@@ -393,7 +368,7 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
                 // Process instruction operands in order. We also track which
                 // units are written to detect conflicting outputs.
                 self.def_units
-                    .clear_and_resize(self.output.stack_layout().num_spillslots() + MAX_REG_UNITS);
+                    .clear_and_resize(self.output.num_spillslots() + MAX_REG_UNITS);
                 self.early_reused_operands.clear();
                 for pass in [Pass::EarlyDef, Pass::Use, Pass::Def] {
                     for (idx, (&op, &alloc)) in operands.iter().zip(operand_allocs).enumerate() {
@@ -502,17 +477,7 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
                                 !self.output.reginfo().is_memory(reg),
                                 "Stack to stack move between {from} and {to}"
                             );
-                            let Some((_offset, spillslot_size)) =
-                                self.output.stack_layout().spillslot_layout(slot)
-                            else {
-                                bail!("{slot} has no stack layout");
-                            };
-                            ensure!(
-                                reginfo.spillslot_size(bank) == spillslot_size,
-                                "{slot} has wrong size for {bank}: expected {}, got {}",
-                                reginfo.spillslot_size(bank),
-                                spillslot_size
-                            );
+                            self.check_spillslot(slot, bank)?;
                             match to.kind() {
                                 AllocationKind::PhysReg(_) => {
                                     // Restore a previously evicted register.
@@ -584,27 +549,29 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
     }
 
     /// Checks that the allocation can hold values of the given bank.
-    fn check_bank(&self, alloc: Allocation, bank: RegBank) -> Result<()> {
+    fn check_bank(&mut self, alloc: Allocation, bank: RegBank) -> Result<()> {
         let reginfo = self.output.reginfo();
         match alloc.kind() {
             AllocationKind::PhysReg(reg) => ensure!(
                 reginfo.bank_for_reg(reg) == Some(bank),
                 "{bank} doesn't contain {reg}"
             ),
-            AllocationKind::SpillSlot(slot) => {
-                let Some((_offset, spillslot_size)) =
-                    self.output.stack_layout().spillslot_layout(slot)
-                else {
-                    bail!("{slot} has no stack layout");
-                };
-                ensure!(
-                    reginfo.spillslot_size(bank) == spillslot_size,
-                    "{slot} has wrong size for {bank}: expected {}, got {}",
-                    reginfo.spillslot_size(bank),
-                    spillslot_size
-                );
-            }
+            AllocationKind::SpillSlot(slot) => self.check_spillslot(slot, bank)?,
         }
+        Ok(())
+    }
+
+    /// Checks that a spill slot can hold a value in the given bank.
+    fn check_spillslot(&mut self, slot: SpillSlot, bank: RegBank) -> Result<()> {
+        let Some(size) = self.output.spillslot_size(slot) else {
+            bail!("{slot} is not an active spill slot");
+        };
+        let expected = self.output.reginfo().spillslot_size(bank);
+        ensure!(
+            size == expected,
+            "{slot} has wrong size for {bank}: expected {expected}, got {size}"
+        );
+        self.referenced_spillslots.insert(slot);
         Ok(())
     }
 
@@ -677,7 +644,7 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
     }
 
     /// Checks that the allocation is compatible with the given register class.
-    fn check_class(&self, alloc: Allocation, class: RegClass) -> Result<()> {
+    fn check_class(&mut self, alloc: Allocation, class: RegClass) -> Result<()> {
         let reginfo = self.output.reginfo();
         match alloc.kind() {
             AllocationKind::PhysReg(reg) => ensure!(
@@ -689,18 +656,7 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
                     reginfo.class_includes_spillslots(class),
                     "{class} doesn't allow spillslots"
                 );
-                let bank = reginfo.bank_for_class(class);
-                let Some((_offset, spillslot_size)) =
-                    self.output.stack_layout().spillslot_layout(slot)
-                else {
-                    bail!("{slot} has no stack layout");
-                };
-                ensure!(
-                    reginfo.spillslot_size(bank) == spillslot_size,
-                    "{slot} has wrong size for {bank}: expected {}, got {}",
-                    reginfo.spillslot_size(bank),
-                    spillslot_size
-                );
+                self.check_spillslot(slot, reginfo.bank_for_class(class))?;
             }
         }
         Ok(())
@@ -914,7 +870,8 @@ pub fn check_output(output: &Output<'_, impl Function, impl RegInfo>) -> Result<
         blocks_to_check: SparseMap::with_max_index(output.func.num_blocks()),
         block_entry_state: SecondaryMap::with_max_index(output.func.num_blocks()),
         state: CheckerState::new(output),
-        evicted: SparseMap::with_max_index(output.stack_layout().num_spillslots()),
+        evicted: SparseMap::with_max_index(output.num_spillslots()),
+        referenced_spillslots: EntitySet::with_max_index(output.num_spillslots()),
         blockparams_to_insert: vec![],
         next_inst: Inst::new(0),
         early_reused_operands: vec![],

@@ -361,7 +361,7 @@ impl MoveResolver {
         allocations.assert_all_assigned();
 
         self.parallel_move_resolver
-            .prepare(func, spill_allocator.stack_layout.num_spillslots());
+            .prepare(func, spill_allocator.slots.len());
         self.dest_half_moves
             .sort_unstable_by_key(|&(pos, _, _)| pos);
         for half_moves in self.dest_half_moves.chunk_by(|a, b| a.0 == b.0) {
@@ -534,11 +534,6 @@ impl MoveResolver {
     pub fn edits_from(&self, inst: Inst) -> &[(Inst, Option<Edit>)] {
         let idx = self.edits.partition_point(|&(pos, _)| pos < inst);
         &self.edits[idx..]
-    }
-
-    /// Returns the full list of edits.
-    pub fn edits(&self) -> &[(Inst, Option<Edit>)] {
-        &self.edits
     }
 
     /// Returns the mutable list of edits starting from the given instruction.

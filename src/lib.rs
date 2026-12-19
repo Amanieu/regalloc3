@@ -287,7 +287,7 @@ impl RegisterAllocator {
         )?;
 
         // Allocate spill slots.
-        self.spill_allocator.allocate(&mut self.stats)?;
+        self.spill_allocator.allocate(&mut self.stats);
 
         // Generate move instructions between registers.
         self.move_resolver.generate_moves(
@@ -316,23 +316,14 @@ impl RegisterAllocator {
         )?;
 
         // Eliminate moves that write to spill slots that are never read.
-        if options.dead_spill_elimination {
-            self.dead_spill_elimination.run(
-                &mut self.move_resolver,
-                &self.spill_allocator,
-                &self.allocations,
-                &mut self.stats,
-                func,
-            );
-        }
-
-        // Assign final stack offsets only after all move generation and
-        // optimization has finished.
-        self.spill_allocator.finalize_stack_layout(
-            &self.move_resolver,
+        self.dead_spill_elimination.run(
+            &mut self.move_resolver,
+            self.spill_allocator.slots.len(),
             &self.allocations,
             &mut self.stats,
-        )?;
+            func,
+            options.dead_spill_elimination,
+        );
 
         let output = Output {
             regalloc: self,
@@ -605,7 +596,6 @@ pub struct Stats {
     spill_segments: usize,
     initial_spillslots: usize,
     final_spillslots: usize,
-    spill_area_size: usize,
 
     // Stats from move resolver.
     edits: usize,

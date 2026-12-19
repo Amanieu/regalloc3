@@ -468,12 +468,8 @@ impl<F: Function, R: RegInfo> fmt::Display for Output<'_, F, R> {
         let func = self.function();
 
         // Spill slots
-        let spillslot_area_size = self.stack_layout().spillslot_area_size();
-        writeln!(f, "spillslot_area_size = {spillslot_area_size}")?;
-        for slot in self.stack_layout().spillslots() {
-            if let Some((offset, size)) = self.stack_layout().spillslot_layout(slot) {
-                writeln!(f, "{slot}: offset={offset} size={size}")?;
-            }
+        for (slot, size) in self.spillslots() {
+            writeln!(f, "{slot}: size={size}")?;
         }
 
         // Blocks

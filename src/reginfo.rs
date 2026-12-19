@@ -306,7 +306,7 @@ pub trait RegInfo {
 
     /// Spillslot size needed for a value in this register bank.
     ///
-    /// The spillslot is guaranteed to be aligned to this size.
+    /// Banks with the same size can share spill slots.
     fn spillslot_size(&self, bank: RegBank) -> SpillSlotSize;
 
     // ----------------

@@ -449,8 +449,7 @@ impl StateTracker {
         self.last_spilled_in.clear_and_resize(func.num_values());
         self.value_regs.grow_to(func.num_values());
         self.last_unit_write.grow_to(MAX_REG_UNITS);
-        self.spillslot_values
-            .grow_to(spill_allocator.stack_layout.num_spillslots());
+        self.spillslot_values.grow_to(spill_allocator.slots.len());
     }
 
     /// Resets the state tracker to a clean slate with no live values.
