@@ -186,7 +186,21 @@ impl UnitReservations {
                     // reservations. This is important for calculating eviction
                     // costs since fixed uses cannot be evicted.
                     if entry.fixed_use != !0 {
-                        for &(from, value) in &self.fixed_uses[entry.fixed_use as usize..] {
+                        let mut uses = &self.fixed_uses[entry.fixed_use as usize..];
+                        // Check the first use before searching the remaining slice:
+                        // most reservations only overlap a handful of fixed uses.
+                        if uses.first().is_some_and(|&(from, _)| {
+                            from.end_for_fixed_use_reservation() <= segment.live_range().from
+                        }) {
+                            // Skip expired uses instead of repeatedly scanning them.
+                            // Fixed uses have equal lengths and are sorted by start,
+                            // so their end points are sorted as well.
+                            let skip = uses.partition_point(|&(from, _)| {
+                                from.end_for_fixed_use_reservation() <= segment.live_range().from
+                            });
+                            uses = &uses[skip..];
+                        }
+                        for &(from, value) in uses {
                             if from >= segment.live_range().to {
                                 break;
                             }
